@@ -4,6 +4,9 @@ __pycache__/
 .venv/
 venv/
 
+# Local firmware, board/USB dumps, downloaded tools and build experiments
+bin/
+
 # firmware images and dumps: never commit board images (MAC/serial/UUID live in
 # the stock dump, and vendor ROMs are not redistributable)
 *.rom

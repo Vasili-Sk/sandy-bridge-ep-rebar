@@ -30,7 +30,8 @@
 #   4. after the write, the chip read-back equals the image byte-for-byte across
 #      the whole BIOS region, and the read-back passes structure validation
 #
-# Override any of: BINDIR WORK LAY CHIP STOCK BIOS_OFF BIOS_LEN CHIP_SIZE LPC
+# Override any of: BINDIR WORK LAY CHIP STOCK BIOS_OFF BIOS_LEN CHIP_SIZE LPC SOCKETS
+# SOCKETS defaults to 2: reject the old 8 TiB-PER-CPU image for dual sockets.
 set -uo pipefail
 
 SCRIPT=$(readlink -f "$0")
@@ -40,6 +41,7 @@ CHIP=${CHIP:-N25Q128..3E}
 LAY=${LAY:-$BINDIR/bios.layout}
 STOCK=${STOCK:-$BINDIR/X9DRGQF8.921}
 LPC=${LPC:-00:1f.0}
+SOCKETS=${SOCKETS:-2}
 BIOS_OFF=${BIOS_OFF:-0x400000}
 BIOS_LEN=${BIOS_LEN:-0xC00000}
 CHIP_SIZE=${CHIP_SIZE:-16777216}
@@ -84,13 +86,13 @@ hdr() {
 	echo
 }
 
-check_structure() {	# $1 = file ; returns 1 on any invalid checksum
-	local out
-	out=$($PY "$VER" --structure-only "$1" 2>&1)
-	echo "$out" | grep -E "FV headers|FFS headers|FFS file data" | sed 's/^/  /'
-	if echo "$out" | grep -q INVALID; then
-		echo "  [!] INVALID CHECKSUMS in $1"
-		echo "$out" | grep INVALID | sed 's/^/      /' | head -6
+check_structure() {	# $1 = file ; reject checksum, topology OR verifier execution failure
+	local out rc=0
+	out=$("$PY" "$VER" --sockets "$SOCKETS" --structure-only "$1" 2>&1) || rc=$?
+	echo "$out" | grep -E "FV headers|FFS headers|FFS file data|CPU[12] MMIOH" | sed 's/^/  /'
+	if [ "$rc" -ne 0 ]; then
+		echo "  [!] INVALID IMAGE / verifier failure in $1 (exit $rc)"
+		printf '%s\n' "$out"
 		return 1
 	fi
 	return 0
@@ -153,7 +155,8 @@ case "$CMD" in
 check)
 	hdr
 	echo "== structure validation =="
-	check_structure "$IMG" && echo "  all checksums valid"
+	check_structure "$IMG" || exit 1
+	echo "  all checksums and per-CPU MMIOH bounds valid"
 	echo
 	show_delta
 	;;
@@ -170,7 +173,7 @@ flash)
 	echo "  ok"
 	echo
 	echo "== gate 2: structure validation =="
-	check_structure "$IMG" || { echo "  [!] refusing to flash an image with invalid checksums"; exit 1; }
+	check_structure "$IMG" || { echo "  [!] refusing to flash an invalid image/topology"; exit 1; }
 	echo "  ok"
 	echo
 	show_delta
@@ -201,7 +204,7 @@ print('  READ-BACK == IMAGE BIOS REGION: PASS' if af == img
 sys.exit(0 if af == img else 1)
 PY
 	[ $? -eq 0 ] || exit 1
-	check_structure "$WORK/after-$STAMP.bin"
+	check_structure "$WORK/after-$STAMP.bin" || exit 1
 	echo
 	echo "  Done. Power-cycle now: the new code has not run yet."
 	echo "  The BIOS region write covers the UEFI variable store: boot entries reset."

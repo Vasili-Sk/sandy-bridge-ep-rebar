@@ -8,7 +8,8 @@ against the stock image.  Nothing else is required, and no other arguments are.
 
 What it applies:
 
-  1. MMIOH (64-bit) aperture 1 TiB -> 8 TiB, so a 64 GiB GPU BAR lands inside
+  1. MMIOH (64-bit) aperture 1 TiB -> 4 TiB PER CPU (two CPUs by default),
+     so a 64 GiB GPU BAR lands inside
      the window the chipset decodes.  7 code bytes in the PEIM IvtQpiandMrcInit
      (FV02) + its FFS file-data checksum byte.
   2. the root-bridge 32-bit aperture published in the DSDT, 0x80000000/0x7C000000
@@ -17,7 +18,10 @@ What it applies:
      (FV01), which is Tiano-compressed, so the module is expanded, patched,
      stored uncompressed and the volume repacked; both FFS checksums recomputed.
 
-Both shapes written here are the ones flashed and POSTed on the reference board.
+The old 8 TiB setting was flashed only in single-CPU operation. Corrected
+4 TiB-per-CPU boot is user-confirmed on 2x E5-2620 v2, Above 4G enabled, and
+MI210 visible in Linux. ROCm and exact BAR size were not re-measured in that
+report. --sockets 1 --size 0x2000 restores the SINGLE-CPU-only setting.
 
 Everything is done by byte pattern with an occurrence-count assert; the input
 image is opened read-only and never modified.  The step scripts remain usable on
@@ -33,6 +37,8 @@ import os
 import re
 import subprocess
 import sys
+
+from patch_mmioh import mmioh_windows
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -92,8 +98,10 @@ def main():
                          "proven on hardware.")
     ap.add_argument("--no-verify", action="store_true",
                     help="skip the independent verification pass")
-    ap.add_argument("--size", help="MMIOH size in GiB, power of two "
-                                   "(default 0x2000 = 8 TiB, the maximum legal here)")
+    ap.add_argument("--size", type=lambda s: int(s, 0), default=0x1000,
+                    help="MMIOH size PER CPU in GiB (default 0x1000 = 4 TiB)")
+    ap.add_argument("--sockets", type=int, choices=(1, 2), default=2,
+                    help="maximum installed CPUs; default 2, checks BOTH windows")
     a = ap.parse_args()
 
     src = os.path.abspath(a.image)
@@ -103,8 +111,14 @@ def main():
         sys.exit("empty file: %s" % a.image)
     dst = os.path.abspath(a.out) if a.out else \
         os.path.join(os.path.dirname(src), stem(src) + ".rebar.bin")
-    if dst == src:
+    if dst == src or (os.path.exists(dst) and os.path.samefile(dst, src)):
         sys.exit("refusing to write over the input image")
+    if os.path.exists(dst):
+        sys.exit("refusing to overwrite existing output: %s" % dst)
+    try:
+        mmioh_windows(a.size, a.sockets)
+    except ValueError as exc:
+        sys.exit("ABORT: %s" % exc)
 
     here = os.path.dirname(os.path.abspath(__file__))
     stock_logo = os.path.join(here, "logo", "logo.dat")
@@ -119,7 +133,7 @@ def main():
 
     stages = []
     extra = ["--recompress"] if a.recompress else []
-    msize = ["--size", a.size] if a.size else []
+    msize = ["--size", hex(a.size), "--sockets", str(a.sockets)]
 
     print("input   %s  (%d bytes)" % (os.path.basename(src), os.path.getsize(src)))
     print("output  %s" % os.path.basename(dst))
@@ -147,13 +161,15 @@ def main():
                 os.remove(s)
 
     if not a.no_verify:
-        rc = run("verify_image.py", [src, dst], False)
+        rc = run("verify_image.py", ["--sockets", str(a.sockets), src, dst], False)
         if rc != 0:
             sys.exit("\nVERIFICATION FAILED - do not flash %s" % os.path.basename(dst))
 
-    print("\n%s\n  %-24s ready to flash (main BIOS region only)\n%s"
-          % ("=" * 66, os.path.basename(dst), "=" * 66))
-    print("  patches: MMIOH 1 TiB -> 8 TiB, published aperture ECAM-excluded")
+    print("\n%s\n  %-24s %s; hardware validation required\n%s"
+          % ("=" * 66, os.path.basename(dst),
+             "built, NOT verified" if a.no_verify else "verified", "=" * 66))
+    print("  patches: MMIOH 1 TiB -> %g TiB PER CPU (%d CPU budget), published aperture ECAM-excluded"
+          % (a.size / 1024, a.sockets))
     print("  logo   : %s" % ("replaced" if logo else "unchanged"))
     return 0
 

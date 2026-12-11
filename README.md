@@ -6,7 +6,12 @@ aperture collision that stops the big BAR from being *used*.
 
 Reference board: **Supermicro X9DRG-QF** (C602 "Patsburg", AMI Aptio IV), BIOS
 3.3 (`X9DRGQF8.921`), Xeon **E5-2690 v2**, AMD Instinct **MI210** (64 GiB BAR0).
-Both patches are **flashed and running on that board**.
+The earlier **8 TiB, single-CPU** build is flashed and running on that board.
+**Dual-socket correction:** MMIOH is allocated **per CPU**. The default is now
+**4 TiB per CPU**, not 8 TiB; the old value overflows physical address space with
+two CPUs. Corrected dual-socket boot is **user-confirmed on 2x E5-2620 v2**,
+with all installed memory detected, Above 4G enabled and MI210 visible in Linux.
+See [docs/DUAL_SOCKET.md](docs/DUAL_SOCKET.md) before using an existing image.
 
 Pure Python, no proprietary tool in the build path.
 
@@ -30,21 +35,22 @@ logo    logo.dat
 ALL CHECKS PASSED
 
 ==================================================================
-  X9DRGQF8.921.rebar.bin   ready to flash (main BIOS region only)
+  X9DRGQF8.921.rebar.bin   verified; hardware validation required
 ==================================================================
-  patches: MMIOH 1 TiB -> 8 TiB, published aperture ECAM-excluded
+  patches: MMIOH 1 TiB -> 4 TiB PER CPU (2 CPU budget), published aperture ECAM-excluded
   logo   : replaced
 ```
 
-No arguments are needed; the defaults are the shapes proven on the reference
-board. Options:
+The default budgets for two CPUs. Corrected 4 TiB-per-CPU boot has been reported
+working on the configuration above; validate each new hardware setup. Options:
 
 ```bash
 python patch_bios.py X9DRGQF8.921 --nologo             # patches only
 python patch_bios.py X9DRGQF8.921 --logo mine.bmp      # your 640x480 8-bit BMP
 python patch_bios.py X9DRGQF8.921 --logo-uncompressed   # logo shape the reference board runs
 python patch_bios.py X9DRGQF8.921 --recompress          # patch 2 recompressed: 16 B of volume moved, not ~45 KB
-python patch_bios.py X9DRGQF8.921 --size 0x1000         # MMIOH size in GiB (power of two)
+python patch_bios.py X9DRGQF8.921 --size 0x1000         # default: 4 TiB PER CPU, two-CPU budget
+python patch_bios.py X9DRGQF8.921 --sockets 1 --size 0x2000  # SINGLE CPU ONLY: original 8 TiB
 ```
 
 Needs **Python 3.10+** (the `uefi-firmware` wheels carrying the EDK2 Tiano codec
@@ -56,26 +62,36 @@ They are independent; a card can be blocked by one, the other, or both.
 
 | | defect | patch | shape |
 |---|---|---|---|
-| **1** | the 64-bit MMIO aperture (MMIOH) is hard-coded to **1 TiB**, and its size variable is wired to no setup question — so a 64 GiB BAR lands one aperture-width past the end of the window | 7 code bytes in the PEIM `IvtQpiandMrcInit` (FV02), **1 TiB → 8 TiB** | size-preserving, no volume repack; 8 bytes change in total (7 code + 1 FFS checksum) |
+| **1** | the 64-bit MMIO aperture (MMIOH) is hard-coded to **1 TiB**, and its size variable is wired to no setup question — so a 64 GiB BAR lands one aperture-width past the end of the window | 7 code bytes in the PEIM `IvtQpiandMrcInit` (FV02), **1 TiB → 4 TiB per CPU** (8 TiB total for two) | size-preserving, no volume repack; 8 bytes change in total (7 code + 1 FFS checksum) |
 | **2** | the root-bridge **32-bit** aperture published in the DSDT *contains ECAM*, so Linux hands out BARs that alias PCI config space | 14 code bytes in the DXE driver `PciRootBridge` (FV01): subtract ECAM from the published window | module expanded, patched, repacked in place |
 
 **Patch 1 is the ReBAR enabler** — on its own it is enough for a GPU whose BAR
-fits in the 32-bit window plus the 8 TiB 64-bit window. **Patch 2** is needed when
+fits in its CPU's 32-bit window plus the 4 TiB 64-bit window. **Patch 2** is needed when
 the card is SR-IOV / large enough that Linux reallocates the bridge window and
 lands it on ECAM — exactly the MI210 case.
 
-`0x2000` GiB = 8 TiB is the **maximum legal value** on this platform: base
-`0x3800` × 4 GiB = 56 TiB, and base + size must not exceed the CPU's 46-bit
-physical address space. The script refuses anything larger. Patch 1 prints what
-it programmed:
+The available **system-wide** headroom is 8 TiB: default base 56 TiB to the
+46-bit limit of 64 TiB. Firmware allocates the requested size **to each active
+CPU consecutively**, so the two-CPU maximum is `0x1000` GiB = **4 TiB per CPU**.
+The patcher and all verifier modes now check `base + sockets * size`, not just
+the first window. Defaults:
 
 ```
-MMIOH base         0x380000000000  (56 TiB)   [default 0x3800 x 4 GiB]
-MMIOH size         0x080000000000  (8 TiB)   [0x2000 GiB]
-MMIOH mask         0x07ffffffffff   (= size-1, base/mask decoder)
-MMIOH window       0x380000000000 .. 0x3fffffffffff
-top of 46-bit space  0x3fffffffffff   -> window ends EXACTLY at 2^46
+MMIOH size per CPU  0x040000000000  (4 TiB) [0x1000 GiB]
+CPU1 MMIOH window   0x380000000000 .. 0x3bffffffffff  [56,60) TiB
+CPU2 MMIOH window   0x3c0000000000 .. 0x3fffffffffff  [60,64) TiB
 ```
+
+Retune an existing image without rebuilding its logo, NVMe or ECAM patch:
+
+```bash
+python patch_mmioh.py bin/X9DRGQF8.rebar.bin --retune -o bin/X9DRGQF8.rebar-dual4t.bin
+python verify_image.py bin/X9DRGQF8.921 bin/X9DRGQF8.rebar-dual4t.bin
+```
+
+This changes only the size immediate and its FFS data-checksum byte.
+**Do not use the old 8 TiB-per-CPU images with CPU2 installed.**
+[Dual-socket evidence, commands and test status](docs/DUAL_SOCKET.md).
 
 ## Patch 2, step by step
 
@@ -151,7 +167,7 @@ volumes, re-decompresses the patched module out of the image, re-disassembles th
 patch sites it finds (detecting which of the two patches an image carries and
 checking the rest of the image is untouched), recomputes the aperture arithmetic
 from the emitted immediates, and asserts every FFS checksum closes — **171 files,
-171/171 header and 171/171 file-data** in stock and in every built image.
+171/171 header and 171/171 file-data**.
 **All checks must PASS.**
 
 ## POST logo
@@ -233,6 +249,15 @@ points at a stock image to get a per-region byte delta in the output:
 
 ## Results
 
+The corrected 4 TiB-per-CPU build is reported booting with **2x E5-2620 v2**,
+all installed memory detected, **Above 4G Decoding enabled**, and **MI210 visible
+in Linux**. Exact BAR size and ROCm were not re-measured in this report.
+Direct USB-free NVMe boot remains a separate, unconfirmed test.
+
+### Historical single-CPU, 8 TiB measurements
+
+The earlier results below include the original BAR/ROCm measurements:
+
 Before, on Ubuntu with an MI210:
 
 ```
@@ -255,6 +280,7 @@ amdgpu: VRAM: 65520M      /dev/kfd present      rocminfo OK      P2P DMA registe
 | `patch_mmioh.py` | patch 1 — 64-bit MMIOH aperture (raw image → raw image) |
 | `patch_aperture.py` | patch 2 — published 32-bit root-bridge aperture (Tiano de/compression in-process) |
 | `patch_logo.py` | replace the POST logo |
+| `docs/DUAL_SOCKET.md` | per-CPU MMIOH allocation evidence, old 8 TiB overflow, corrected 4 TiB-per-CPU images |
 | `logo/logo.dat` | the compressed logo payload injected into the logo FFS file |
 | `verify_image.py` | independent verifier for the finished image; `--structure-only <image>` audits one image with no baseline |
 | `flash.sh` | gated Linux flasher: size → checksums → double-read backup → write → read-back compare |

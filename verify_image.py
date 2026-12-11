@@ -9,7 +9,8 @@ WHAT THE IMAGES ARE
 -------------------
 stock = Supermicro X9DRGQF8.921 (3.3), 16 MiB raw SPI.
 final = stock + any subset of the two patches:
-      + MMIOH aperture 1 TiB -> 8 TiB: 7 code bytes in the PEIM
+      + MMIOH aperture 1 TiB -> 4 TiB PER CPU by default (two sockets);
+        up to 8 TiB only with --sockets 1: 7 code bytes in the PEIM
         IvtQpiandMrcInit (FV02) + its FFS file-data checksum byte.
       + published root-bridge 32-bit MMIO aperture 0x80000000/0x7C000000 ->
         0x90000000/0x6C000000: 14 code bytes in the DXE driver PciRootBridge
@@ -51,6 +52,7 @@ carry 0xAA with the attribute clear.  So both fields are LIVE on this image.
 The FV header Checksum does NOT close on any of the 3 volumes in stock
 (residue Supermicro ships); it is reported, not asserted.
 """
+import argparse
 import hashlib
 import re
 import struct
@@ -161,11 +163,43 @@ def pe32_of(d, g):
                     return b2
     return None
 
-def structure_only(path):
+def mmioh_topology(d, sockets):
+    """Re-derive EVERY per-CPU window from the image, not the patcher output."""
+    site = 0xE3019E
+    code = d[site:site + 10]
+    if code == bytes.fromhex("0fb796c00200006685d2"):
+        info("MMIOH load is stock; no forced size immediate to validate")
+        return
+    chk(code[:1] == b"\xba" and code[5:] == bytes.fromhex("66906685d2"),
+        "MMIOH patch is mov edx,imm32; nop; original test dx,dx")
+    if code[:1] != b"\xba" or code[5:] != bytes.fromhex("66906685d2"):
+        return
+    size = struct.unpack_from("<I", code, 1)[0]
+    base = struct.unpack_from("<I", d, 0xE3018C)[0] << 32
+    chk(d[0xE30189:0xE30190] == bytes.fromhex("c745d800380000"),
+        "MMIOH default base initializer is 56 TiB")
+    chk(d[0xE30488:0xE3048D] == bytes.fromhex("e831d80300")
+        and d[0xE30497:0xE3049C] == bytes.fromhex("e847d80300")
+        and d[0xE6DCD0:0xE6DCD4] == bytes.fromhex("03c113da")
+        and d[0xE6DCF2:0xE6DCF7] == bytes.fromhex("03c183d300"),
+        "per-CPU allocation adds full size-minus-one, then advances by one")
+    valid = 0 < size <= 0xFFFF and size & (size - 1) == 0
+    chk(valid, f"MMIOH size {size:#x} GiB is a positive power of two fitting 16 bits")
+    if not valid:
+        return
+    for cpu in range(sockets):
+        lo = base + cpu * (size << 30)
+        hi = lo + (size << 30) - 1
+        chk(hi < 1 << PHYS,
+            f"CPU{cpu+1} MMIOH {lo:#014x}..{hi:#014x} stays inside {PHYS}-bit physical space")
+    info(f"topology check assumes up to {sockets} installed CPU(s); size is PER CPU")
+
+
+def structure_only(path, sockets=2):
     """Validate one image's firmware structure -- no baseline, no patch checks.
 
-    This is the mode a flashing script calls before writing. It answers exactly
-    one question: are the FFS checksums in this image valid? A build with a stale
+    This mode validates FFS integrity and every declared CPU MMIOH window.
+    A build with a stale
     file-data checksum is bootable by this firmware but structurally broken (it
     truncates MMTool's volume walk, and a broken *header* checksum is what killed
     the rev-1 board -- see AGENTS.md §7), so it is a hard gate on a flash.
@@ -173,10 +207,13 @@ def structure_only(path):
     d = open(path, "rb").read()
     print(f"image {path}\n      {len(d):,} B  sha256 {hashlib.sha256(d).hexdigest()}")
     chk(len(d) == 16 * 1024 * 1024, f"16 MiB ({len(d):,} B)")
+    if len(d) != 16 * 1024 * 1024:
+        sys.exit(1)
     chk(struct.unpack_from("<I", d, 0x10)[0] == 0x0FF0A55A,
         "flash descriptor signature at 0x10 intact")
     vs = volumes(d)
     chk(len(vs) == 3, f"3 firmware volumes ({len(vs)})")
+    mmioh_topology(d, sockets)
     hdrs = sum(1 for _, _, _, hok, _ in vs if hok)
     info(f"FV headers     : FV header checksum field closes on {hdrs}/{len(vs)} "
          "(stock ships 0/3; informational -- the board boots with it broken)")
@@ -195,11 +232,19 @@ def structure_only(path):
     sys.exit(0 if ok else 1)
 
 
-_args = [x for x in sys.argv[1:] if x != "--structure-only"]
-if len(_args) == 1:
-    structure_only(_args[0])
-
-stock_f, final_f = _args[0], _args[1]
+parser = argparse.ArgumentParser(description=__doc__.split("WHAT THE IMAGES ARE")[0])
+parser.add_argument("--structure-only", action="store_true", help="audit one image without a baseline")
+parser.add_argument("--sockets", type=int, choices=(1, 2), default=2,
+                    help="maximum installed CPUs (default 2); checks every MMIOH window")
+parser.add_argument("images", nargs="+", help="one image, or stock and final")
+args = parser.parse_args()
+if args.structure_only or len(args.images) == 1:
+    if len(args.images) != 1:
+        parser.error("structure-only needs one image")
+    structure_only(args.images[0], args.sockets)
+if len(args.images) != 2:
+    parser.error("provide stock and final images")
+stock_f, final_f = args.images
 a, b = open(stock_f, "rb").read(), open(final_f, "rb").read()
 print(f"stock {stock_f}\n      {len(a):,} B  sha256 {hashlib.sha256(a).hexdigest()}")
 print(f"final {final_f}\n      {len(b):,} B  sha256 {hashlib.sha256(b).hexdigest()}\n")
@@ -207,6 +252,8 @@ print(f"final {final_f}\n      {len(b):,} B  sha256 {hashlib.sha256(b).hexdigest
 print("=== image shape ===")
 chk(len(b) == 16 * 1024 * 1024, f"16 MiB ({len(b):,} B)")
 chk(len(a) == len(b), "same length as stock (no resize)")
+if len(a) != 0x1000000 or len(b) != 0x1000000:
+    sys.exit(1)
 chk(struct.unpack_from("<I", b, 0x10)[0] == 0x0FF0A55A, "flash descriptor signature at 0x10 intact")
 
 print("\n=== regions that must be byte-identical to stock ===")
@@ -278,7 +325,9 @@ if not mmioh:
     info("MMIOH patch not present in this image (aperture-only build); "
          "site 1 checks skipped, FV02 verified byte-identical above")
 if mmioh:
-    chk(ins[S] == ("mov", "edx, 0x2000"), f"{S:#x} now decodes as mov edx, 0x2000")
+    emitted_size = struct.unpack_from("<I", b, S + 1)[0]
+    chk(ins.get(S) == ("mov", f"edx, {emitted_size:#x}"),
+        f"{S:#x} now decodes as mov edx, {emitted_size:#x}")
     chk(ins[S + 5][0] in ("nop", "xchg"), "padding decodes as a real nop")
     chk(ins[S + 7] == ("test", "dx, dx"), "original test dx,dx preserved")
     chk(ins[S + 0xA][0] == "jne", "original jne preserved (non-zero -> size used)")
@@ -287,11 +336,8 @@ base_u4g = struct.unpack_from("<I", b, 0x0E3018C)[0]
 mult = struct.unpack_from("<I", b, 0x0E301DE)[0]
 chk(mult == 0x40000000, f"callee multiplier {mult:#x} = 1 GiB -> field unit is GiB")
 chk(base_u4g == 0x3800, f"base {base_u4g:#x} x 4 GiB = {base_u4g << 32 >> 40} TiB")
+mmioh_topology(b, args.sockets)
 if mmioh:
-    chk(size_gib & (size_gib - 1) == 0 and size_gib <= 0xFFFF,
-        f"size {size_gib:#x} GiB is a power of two and fits the 16-bit field")
-    base_addr, top = base_u4g << 32, (base_u4g << 32) + (size_gib << 30)
-    chk(top == 1 << PHYS, f"window {base_addr:#x}..{top-1:#x} ends exactly at 2^{PHYS}")
     chk(size_gib << 30 >= 64 << 30, f"{size_gib<<30>>30} GiB covers a 64 GiB MI210 BAR0")
     chk((sum(b[g4+0x18:g4+int.from_bytes(b[g4+0x14:g4+0x17],'little')]) + b[g4+0x11]) & 0xFF == 0,
         f"IvtQpiandMrcInit file-data checksum recomputed ({b[g4+0x11]:#04x})")

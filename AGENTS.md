@@ -5,7 +5,12 @@ from the image, the disassembly, or the running machine. Hypotheses say so.
 
 Repo files: `patch_bios.py`, `patch_mmioh.py`, `patch_aperture.py`,
 `patch_logo.py`, `verify_image.py`, `flash.sh`, `tools/mmtool_run.py`,
-`docs/FLASHING.md`.
+`docs/FLASHING.md`, `docs/DUAL_SOCKET.md`.
+
+**DUAL-SOCKET CORRECTION (§11): the size immediate is PER CPU. Old 8 TiB images
+are single-CPU-only; two CPUs would allocate 56–64 and 64–72 TiB. Default now
+4 TiB per CPU, with a two-CPU bounds check. Corrected dual boot is user-confirmed
+on 2x E5-2620 v2, Above 4G ON, with MI210 visible in Linux.**
 
 ---
 
@@ -29,17 +34,22 @@ fields.
 * Base default shipped by Supermicro = `0x3800` × 4 GiB = **56 TiB**.
 * Size is 16 bits → max `0xFFFF` GiB, but the real ceiling is the CPU's physical
   address space: **base + size ≤ 2^46 = 64 TiB**.
-* ⇒ max legal size at base `0x3800` is **`0x2000` GiB = 8 TiB**, window
-  `0x380000000000 … 0x3FFFFFFFFFFF`, flush with 2^46.
-* A 64 GiB MI210 BAR0 is 1/128 of that window; four MI210s fit with room to
-  spare.
+* ⇒ total available headroom at base `0x3800` is **8 TiB**, but firmware allocates
+  the size **PER CPU**, not once system-wide. The correct bound is
+  **base + installed_CPUs × size ≤ 2^46**.
+* With two CPUs the maximum is **`0x1000` GiB = 4 TiB per CPU**:
+  CPU1 `0x380000000000…0x3BFFFFFFFFFF`, CPU2 `0x3C0000000000…0x3FFFFFFFFFFF`.
+  This is the new default. A 64 GiB MI210 BAR0 is 1/64 of each window.
+* **`0x2000` GiB = 8 TiB is legal only for ONE installed CPU**, with explicit
+  `--sockets 1 --size 0x2000`. It must not be used after installing CPU2.
 * **Consumer platforms (Intel 100→700 series, AMD AM4/AM5) are the ones capped at
   64 GiB** — their MMIOH tables stop there, which is why ReBarUEFI's "MMIOH Size"
   table tops out at 64 GiB and why 64 GB cards fail on them. That ceiling does not
   exist on X9. Do not port a consumer 64 GiB limit into this image, and do not
-  port this image's 8 TiB value to a consumer board.
-* Do **not** raise the size past `0x2000` here: the decoder mask becomes
-  `size-1`, and a window ending above 2^46 decodes addresses the CPU cannot drive.
+  port this image's multi-TiB values to a consumer board.
+* Do **not** exceed `0x1000` per CPU with two CPUs (`0x2000` with only one):
+  the decoder mask becomes `size-1`, and a window ending above 2^46 decodes
+  addresses the CPU cannot drive.
 
 ---
 
@@ -84,8 +94,11 @@ normal boot** — `[esi+0x2c0]` is always non-zero by the time it is tested.
 
 ```
 @0x0e3019e  0f b7 96 c0 02 00 00 66 85 d2   movzx edx,[esi+0x2c0] ; test dx,dx
-          → ba 00 20 00 00 66 90 66 85 d2   mov edx,0x2000 ; nop  ; test dx,dx
+          → ba 00 10 00 00 66 90 66 85 d2   mov edx,0x1000 ; nop  ; test dx,dx
 ```
+
+Default corrected for two CPUs: 4 TiB PER CPU. The historical single-CPU image
+used `ba 00 20 00 00` (8 TiB); do not use that setting with CPU2 installed.
 
 ### Problem B — ECAM (MMCFG) is inside the published 32-bit MMIO aperture
 
@@ -611,8 +624,10 @@ explains the symptom exactly.
   `[esi+0x2c0]` is set to `0x400` unconditionally at `0x0E26972`, so stock already
   takes the `jne` branch and never executes that call. Deleting a call that never
   ran cannot be the delta.
-* **"The 8 TiB aperture value was illegal."** `0x2000` GiB at base `0x3800`×4 GiB
-  closes the window flush with `0x3FFFFFFFFFFF` = 2⁴⁶−1. Legal.
+* **"The 8 TiB aperture value was illegal."** It is legal for **one CPU only**:
+  `0x2000` GiB at base `0x3800`×4 GiB ends at 2⁴⁶−1. The old blanket statement
+  was wrong for two CPUs: the unchanged allocator gives CPU2 another full 8 TiB,
+  above 2⁴⁶. See §11; this is a measured correction, not a dead end.
 * **"The `/P` + `/K` flash flags killed rev 1."** Refuted in §7 — the same command
   flashed the image that boots.
 * **Recompiling the DSDT with `iasl`.** Fails: the resource templates ship with
@@ -679,7 +694,7 @@ Geometry rules that are easy to get wrong:
 
 ## 10. Status
 
-**Proven on hardware** (the reference board, flashed to the main BIOS region;
+**Proven on hardware, historical SINGLE-CPU 8 TiB build** (the reference board, flashed to the main BIOS region;
 the image running on it is stock + patch 1 + patch 2 + a replaced POST logo,
 sha256 `01ea1341…`). Read back out of the flashed chip:
 
@@ -702,3 +717,34 @@ module 009 @0x4a5770  size 0x16168           patch 2 applied, stored UNCOMPRESSE
 re-compressed stream is produced and consumed by the EDK2 Tiano codec and
 round-trips byte-identical, and the volume passes every structural check, but that
 image has not been flashed and POSTed. The uncompressed shape — the default — has.
+
+## 11. Dual-socket MMIOH overflow — measured correction
+
+The old size and bounds check treated MMIOH as a single system-wide window.
+Disassembly shows it is **PER CPU**. `0xE30300..0xE30357` assigns the primary
+window. `0xE30474..0xE304A5` assigns each other active CPU the next base and
+adds the SAME size-minus-one mask, then advances by one. Helpers `0xE6DCBE` and
+`0xE6DCE3` are 64-bit addition, not splitting/division. Debug strings identify
+these as the CPU MMIOH resource records.
+
+At base 56 TiB, 8 TiB per CPU gives CPU1 [56,64) and CPU2 [64,72) TiB; CPU2
+exceeds the 46-bit limit. A user reports no POST with two matching E5-2620 v2s
+while one CPU boots with all four 64 GB DIMMs. This is consistent with the
+allocation bug, but does not prove the precise POST halt without an A/B test.
+
+Default is now **4 TiB per CPU, maximum two CPUs**. `--sockets 1 --size 0x2000`
+is an explicit SINGLE-CPU-only override, not runtime CPU detection/disablement.
+`verify_image.py` checks all declared CPU windows in every mode, including the
+flasher's structure gate. `flash.sh` defaults to `SOCKETS=2` and respects the
+verifier exit status; exceptions/crashes are refusals too.
+
+`patch_mmioh.py --retune` changes an existing valid patch to the requested size,
+refuses overwrites, and updates the file-data checksum. Local corrected images
+change exactly `0xE301A0: 20→10` and `0xE26011: F4→04` from their old bases;
+all other bytes are unchanged. See [docs/DUAL_SOCKET.md](docs/DUAL_SOCKET.md).
+
+**User-confirmed hardware result:** corrected 4 TiB-per-CPU system boots with
+2x E5-2620 v2, both CPUs/all installed memory detected, Above 4G Decoding ON,
+and MI210 visible in Linux. No new BAR-size/ROCm measurements or post-flash chip
+dump were supplied with that report. Native USB-free NVMe boot is not explicitly
+confirmed. Keep these distinctions when updating hardware status.
