@@ -31,7 +31,7 @@
 #      the whole BIOS region, and the read-back passes structure validation
 #
 # Override any of: BINDIR WORK LAY CHIP STOCK BIOS_OFF BIOS_LEN CHIP_SIZE LPC SOCKETS
-# SOCKETS defaults to 2: reject the old 8 TiB-PER-CPU image for dual sockets.
+# SOCKETS defaults to 2: check both per-CPU windows against physical address space.
 set -uo pipefail
 
 SCRIPT=$(readlink -f "$0")

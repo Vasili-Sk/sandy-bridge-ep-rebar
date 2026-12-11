@@ -221,7 +221,7 @@ def walk_fv(d, base, ln, hl):
     """Yield (guid_offset, guid, size) for every FFS file in a volume."""
     p = base + hl
     while p + FFS_HEADER_SIZE <= base + ln:
-        if d[p] == 0xFF:
+        if d[p:p + FFS_HEADER_SIZE] == b"\xff" * FFS_HEADER_SIZE:
             return
         size = int.from_bytes(d[p + 0x14:p + 0x17], "little")
         if not 0x18 <= size <= base + ln - p:
@@ -237,7 +237,7 @@ def fv_blocks(d, base, ln, hl):
     zero-terminated).  Returns [] if it does not describe the volume exactly
     with power-of-two blocks -- the caller refuses that layout.
     """
-    out, p = [], base + hl - 0x10
+    out, p = [], base + 0x38
     while p + 8 <= base + hl:
         nb, bs = struct.unpack_from("<II", d, p)
         if nb == 0 and bs == 0:

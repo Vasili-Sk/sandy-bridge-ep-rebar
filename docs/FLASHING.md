@@ -4,11 +4,10 @@ Board: Supermicro X9DRG-QF, 128-Mbit (16 MiB) SPI flash, AMI Aptio IV.
 
 **Read this whole file before writing anything.** Then read §5.
 
-**Two CPUs: use 4 TiB PER CPU, not the old 8 TiB value.** The original allocator
-repeats the full window for each active CPU; 8 TiB overflows with CPU2 installed.
-See [DUAL_SOCKET.md](DUAL_SOCKET.md). The verifier/flasher now default to checking
-two CPU windows and reject old 8 TiB images. Corrected dual-socket boot is
-user-confirmed on 2x E5-2620 v2, Above 4G ON and MI210 visible in Linux.
+**Default: 4 TiB PER CPU, with a two-CPU bounds check.** Firmware allocates a
+complete window to each active CPU. These flashing addresses are
+**reference-board-specific**; family-wide build support does not make this
+layout portable.
 `SOCKETS=1` is only for auditing/flashing a machine kept single-CPU.
 
 ---
@@ -24,12 +23,9 @@ Reference Code) + QPI init**. If it is rejected or misbehaves, **memory training
 fails and the board will not POST**. This is not a "settings didn't take"
 situation. The board has **no dual-BIOS**.
 
-**Hardware status:** the earlier 8 TiB single-CPU build with patch 2 baked into
-flash has booted. The corrected **4 TiB-per-CPU dual-socket build** is now reported
-booting with both CPUs detected, Above 4G ON and MI210 visible in Linux. Native
-USB-free NVMe boot and fresh BAR/ROCm measurements are not confirmed by that
-report. A structural check alone is not a hardware test. Keep a known-good backup
-and recovery path.
+**Hardware status:** working on X9DRG-QF with both CPUs,
+Above 4G ON, MI210 in Linux and NVMe boot. Keep a known-good backup and recovery
+path; checksums alone do not establish hardware compatibility.
 
 **Therefore: establish a recovery path (§5) before you start. Do not skip it.**
 
@@ -130,25 +126,6 @@ Drop from Supermicro's stock `ami.bat`
 
 AFUDOSU is a 16-bit DOS executable — it needs a real DOS environment, not a
 UEFI shell or Windows prompt.
-
-### FreeCOM batch caveats
-
-For custom USB menus, use documentation for the actual DOS shell, not Windows
-CMD. FreeCOM 0.85a supports `SET /P` line input, quoted `IF` comparisons,
-`CALL`/`GOTO`, and `>`/`>>` redirection. Its `SET` command does **not** update
-`ERRORLEVEL`; validate input itself, and test external programs' exit codes
-immediately after running them.
-
-FreeCOM has an internal `BEEP` command and treats a dot as a command-name
-delimiter: bare `BEEP.COM` can hit the internal-command parser and fail. To run
-an external beeper, use an explicit path such as `\BEEP.COM`. This explains why
-rooted startup calls could work while unqualified menu calls did not.
-Sources: [SET](https://help.fdos.org/en/hhstndrd/batch/set.htm),
-[IF](https://help.fdos.org/en/hhstndrd/batch/if.htm),
-[0.85a command table](https://github.com/FDOS/freecom/blob/com085a/shell/cmdtable.c),
-[parser](https://github.com/FDOS/freecom/blob/com085a/shell/command.c).
-The experimental USB menu/helper kit is not shipped by this repository; these
-syntax findings do not establish a validated headless flashing workflow.
 
 ### After programming
 

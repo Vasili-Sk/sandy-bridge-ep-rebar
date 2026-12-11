@@ -1,4 +1,4 @@
-"""Per-CPU MMIOH limits and old-image regression tests; no hardware access."""
+"""Per-CPU MMIOH bounds and resizing regression tests; no hardware access."""
 import os
 from pathlib import Path
 import subprocess
@@ -91,11 +91,15 @@ class FirmwareLimits(unittest.TestCase):
                 self.assertIn("maximum per CPU is 0x1000", r.stdout + r.stderr)
 
     def test_wrapper_default_and_explicit_single_socket(self):
+        driver = Path(os.environ.get('NVME_FFS', ROOT / 'drivers' / 'NvmExpressDxe_5.ffs'))
+        if not driver.is_file():
+            self.skipTest('reviewed NVMe driver required for the all-patches wrapper')
         with tempfile.TemporaryDirectory() as directory:
             for name, options, immediate in (("dual", (), b"\x00\x10\x00\x00"),
                     ("single", ("--sockets", "1", "--size", "0x2000"), b"\x00\x20\x00\x00")):
                 output = Path(directory) / (name + ".bin")
-                r = self.command("patch_bios.py", self.stock_path, "--nologo", *options, "-o", output)
+                r = self.command("patch_bios.py", self.stock_path, "--nologo", '--nvme-driver', driver,
+                                 *options, "-o", output)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertEqual(output.read_bytes()[0xE3019F:0xE301A3], immediate)
                 self.assertNotIn("ready to flash", r.stdout)
@@ -112,7 +116,7 @@ class FirmwareLimits(unittest.TestCase):
             bad = bytearray(old.read_bytes()); bad[0xE26011] ^= 1; old.write_bytes(bad)
             r = self.command("patch_mmioh.py", old, "--retune", "-o", output)
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("checksums/attributes invalid", r.stdout + r.stderr)
+            self.assertIn("checksum failure", r.stdout + r.stderr)
             self.assertFalse(output.exists())
 
 

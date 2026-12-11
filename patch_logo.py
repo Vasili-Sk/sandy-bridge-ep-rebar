@@ -84,10 +84,12 @@ def find_fvs(d):
 
 def walk_fv(d, base, ln, hl):
     p = base + hl
-    while p < base + ln:
-        size = int.from_bytes(d[p + 20:p + 23], "little")
-        if size == 0:
+    while p + 24 <= base + ln:
+        if d[p:p + 24] == b"\xff" * 24:
             return
+        size = int.from_bytes(d[p + 20:p + 23], "little")
+        if not 24 <= size <= base + ln - p:
+            die("invalid FFS layout at %#x" % p)
         yield p, uuid.UUID(bytes_le=d[p:p + 16]), size, d[p + 18]
         p += (size + 7) & ~7
 

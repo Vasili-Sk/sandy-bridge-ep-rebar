@@ -21,3 +21,6 @@ bios-backups/
 # MMTool is a proprietary AMI binary - fetch it from your own firmware package
 *.exe
 MMTOOL_*.exe
+
+# Downloaded community NVMe FFS: pinned provenance in docs/NVME.md
+drivers/*.ffs

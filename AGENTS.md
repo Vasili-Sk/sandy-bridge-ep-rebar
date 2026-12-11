@@ -4,13 +4,13 @@ Technical reference for patching this firmware. Every number here was measured
 from the image, the disassembly, or the running machine. Hypotheses say so.
 
 Repo files: `patch_bios.py`, `patch_mmioh.py`, `patch_aperture.py`,
-`patch_logo.py`, `verify_image.py`, `flash.sh`, `tools/mmtool_run.py`,
-`docs/FLASHING.md`, `docs/DUAL_SOCKET.md`.
+`patch_logo.py`, `patch_nvme.py`, `verify_image.py`, `flash.sh`, `tools/mmtool_run.py`,
+`docs/FLASHING.md`, `docs/NVME.md`.
 
-**DUAL-SOCKET CORRECTION (§11): the size immediate is PER CPU. Old 8 TiB images
-are single-CPU-only; two CPUs would allocate 56–64 and 64–72 TiB. Default now
-4 TiB per CPU, with a two-CPU bounds check. Corrected dual boot is user-confirmed
-on 2x E5-2620 v2, Above 4G ON, with MI210 visible in Linux.**
+**Default: 4 TiB PER CPU, with a two-CPU bounds check (§12). The main command
+applies MMIOH, ECAM, logo and NVMe together. Compatible BIOS-family discovery
+is described in [README.md](README.md); measurements below are for the
+reference X9DRG-QF unless stated otherwise.**
 
 ---
 
@@ -34,20 +34,17 @@ fields.
 * Base default shipped by Supermicro = `0x3800` × 4 GiB = **56 TiB**.
 * Size is 16 bits → max `0xFFFF` GiB, but the real ceiling is the CPU's physical
   address space: **base + size ≤ 2^46 = 64 TiB**.
-* ⇒ total available headroom at base `0x3800` is **8 TiB**, but firmware allocates
-  the size **PER CPU**, not once system-wide. The correct bound is
-  **base + installed_CPUs × size ≤ 2^46**.
+* Firmware allocates the size **PER CPU**, not once system-wide. The correct
+  bound is **base + installed_CPUs × size ≤ 2^46**.
 * With two CPUs the maximum is **`0x1000` GiB = 4 TiB per CPU**:
   CPU1 `0x380000000000…0x3BFFFFFFFFFF`, CPU2 `0x3C0000000000…0x3FFFFFFFFFFF`.
-  This is the new default. A 64 GiB MI210 BAR0 is 1/64 of each window.
-* **`0x2000` GiB = 8 TiB is legal only for ONE installed CPU**, with explicit
-  `--sockets 1 --size 0x2000`. It must not be used after installing CPU2.
+  This is the default. A 64 GiB MI210 BAR0 is 1/64 of each window.
 * **Consumer platforms (Intel 100→700 series, AMD AM4/AM5) are the ones capped at
   64 GiB** — their MMIOH tables stop there, which is why ReBarUEFI's "MMIOH Size"
   table tops out at 64 GiB and why 64 GB cards fail on them. That ceiling does not
   exist on X9. Do not port a consumer 64 GiB limit into this image, and do not
   port this image's multi-TiB values to a consumer board.
-* Do **not** exceed `0x1000` per CPU with two CPUs (`0x2000` with only one):
+* Do **not** exceed `0x1000` per CPU at this base with two CPUs:
   the decoder mask becomes `size-1`, and a window ending above 2^46 decodes
   addresses the CPU cannot drive.
 
@@ -97,8 +94,7 @@ normal boot** — `[esi+0x2c0]` is always non-zero by the time it is tested.
           → ba 00 10 00 00 66 90 66 85 d2   mov edx,0x1000 ; nop  ; test dx,dx
 ```
 
-Default corrected for two CPUs: 4 TiB PER CPU. The historical single-CPU image
-used `ba 00 20 00 00` (8 TiB); do not use that setting with CPU2 installed.
+Default: 4 TiB PER CPU, checked against the declared CPU budget.
 
 ### Problem B — ECAM (MMCFG) is inside the published 32-bit MMIO aperture
 
@@ -147,9 +143,9 @@ All three FV headers: `_FVH`, `HeaderLength = 0x48`, FFS files start at
 `fv + 0x48`. No nested FV.
 
 The counts above are MMTool's summary. A raw FFS walk finds **1 / 142 / 28 = 171**
-files, because it also yields entries MMTool's summary omits. 171 is the number
-`verify_image.py` checks, and every one of them closes both FFS checksums — in
-stock and in every built image.
+files, because it also yields entries MMTool's summary omits. These are reference
+counts, not family-wide constants. `verify_image.py` derives counts from the
+image and requires every header/data checksum to close.
 
 | # | Name | GUID | Location | Compressed | Uncompressed |
 |---|---|---|---|---|---|
@@ -358,14 +354,14 @@ the *header* checksum alone.
 
 | field | enforced by firmware? | evidence |
 |---|---|---|
-| FFS **header** checksum | **Yes** | §7: the rev-1 image broke it in the MRC PEIM and the board did not POST |
-| FFS **file-data** checksum | **No** | rev-2 boots with it stale (§7) |
+| FFS **header** checksum | **Yes** | MRC header failure can prevent POST (§7) |
+| FFS **file-data** checksum | **No** | stale data checksums have been observed to boot; still recompute them |
 | MMTool, on `/r` import | **Yes** (file-data) | rejects a one-byte change anywhere in the module |
 
 So a content patch *must* keep the header checksum closing, and *should*
 recompute the file-data checksum: the firmware tolerates the latter being stale,
 MMTool does not, and a stale one silently truncates MMTool's volume walk (the
-tripwire below). Rev 1 is what happens when you fix the wrong one.
+tripwire below). Never compensate for a content change in the header checksum.
 
 ### The repair (what the patchers do)
 
@@ -403,7 +399,9 @@ FV00 = 1, FV01 = 140, FV02 = **26**. A patch that edits code bytes in an FV02
 module and leaves the checksum untouched makes MMTool report **FV02 = 4**.
 Recompute it and 26 comes back.
 
-**Any build whose MMTool file counts differ from stock's is not finished.**
+**Any build whose MMTool file counts differ unexpectedly from stock's is not
+finished.** NVMe insertion (§11), included by default, deliberately adds one DXE file:
+MMTool must then report **1 / 141 / 26**, not 1 / 140 / 26.
 
 ---
 
@@ -502,10 +500,8 @@ removes AFU's last refusal.
 
 Supermicro's own flash script (`ami.bat`, shipped in the same package) runs
 `AFUDOSU.EXE %1 /P /B /N /K /R /FDT /MER /OPR`, putting the boot block and three ME
-regions in scope. That is the vendor's shape for a full stock image, and it has
-flashed a patched image on this board without harm — so it is not the reason the
-rev-1 build died (§7). Prefer the narrow form anyway: fewer regions in scope means
-fewer ways to half-write a locked one.
+regions in scope. Prefer the narrow form: fewer regions in scope means fewer
+ways to half-write a locked one.
 
 ### flashrom: do not derive the layout from the image file
 
@@ -553,53 +549,21 @@ above. Its gates, in order, each a hard stop:
    region and passes structure validation itself.
 
 Gate 3 is the one that catches an unstable read path before it costs you a chip.
-Gate 2 is the one that would have stopped rev 1 (§7): a broken FFS header
-checksum in the MRC PEIM is a refusal, not a brick. `check` and `verify` need
+Gate 2 refuses a broken MRC FFS header checksum before flashing. `check` and `verify` need
 neither root nor flashrom, so an image can be audited on any machine.
 
 ---
 
-## 7. Post-mortem: the rev-1 brick
+## 7. MRC checksum failure risk
 
-A rev-1 build of the MMIOH patch bricked a board. The cause is a checksum field,
-not a flash flag — and the distinction is the whole lesson.
+`IvtQpiandMrcInit` performs memory training. A broken FFS **header** checksum can
+cause the loader to reject it and prevent POST; BMC activity is not proof that
+the host initialized. Recovery may require an external SPI programmer.
 
-Rev 1 changed **8 bytes** vs stock: 7 code bytes at `0x0E3019E` (identical to every
-later revision) **plus** `0x00E26010`, which is `IntegrityCheck.Header` of
-`IvtQpiandMrcInit` — the MRC/QPI-init PEIM. Boot block, flash descriptor, ME, GBE
-and NVRAM: 0 bytes differ from stock.
-
-| build | `0x00E26010` header | header checksum | file checksum | outcome |
-|---|---|---|---|---|
-| stock | `0x5a` | closes | closes | boots |
-| **rev 1** | `0xa8` | **BROKEN** | stale | **board dead** |
-| rev 2 | `0x5a` | **closes** | stale | **boots, flashed** |
-| rev 3+ | `0x5a` | closes | closes | current builds |
-
-Rev 1 and rev 2 differ in **one byte**, and rev 2 boots. So the byte is the
-discriminator — and the flags are not: both images were flashed from a FreeDOS
-USB stick with the same AFUDOSU command line,
-`AFUDOSU.EXE PATCH.BIN /P /B /N /K /R /FDT /MER /OPR /SANTA`, byte for byte.
-
-The mechanism is legible. The 7 code bytes change the file-data sum by **+0x4e
-(78)**. The rev-1 patch computed that delta correctly and applied it to the
-**header** checksum at `+0x10` instead of the **file-data** checksum at `+0x11`.
-Net effect: the field that needed no change got broken, and the field that needed
-changing stayed stale.
-
-`IvtQpiandMrcInit` is the memory-training PEIM. Break its FFS **header** checksum,
-the volume walk rejects the file, memory training never runs: fans spin, BMC
-heartbeat alive, host never fetches the reset vector. It also explains why
-`Ctrl+Home` recovery produced no video and no second beep — the recovery agent is
-found by walking the same FFS.
-
-**Rule: the FFS header checksum is load-bearing. The file-data checksum is not
-enforced by the firmware, only by MMTool. Never "fix" a header checksum to
-compensate for a content change — the content change never affects it.**
-
-Caveat: this is a single A/B pair, and the rev-1 flash could in principle have
-been interrupted. There is no evidence that it was, and the byte difference
-explains the symptom exactly.
+**Never change the header checksum to compensate for a payload edit.** Payload
+changes affect only the file-data checksum. A size-preserving MRC patch must
+leave the valid header checksum unchanged and close the file-data checksum.
+The build and flasher must refuse any checksum failure before programming.
 
 ---
 
@@ -624,12 +588,6 @@ explains the symptom exactly.
   `[esi+0x2c0]` is set to `0x400` unconditionally at `0x0E26972`, so stock already
   takes the `jne` branch and never executes that call. Deleting a call that never
   ran cannot be the delta.
-* **"The 8 TiB aperture value was illegal."** It is legal for **one CPU only**:
-  `0x2000` GiB at base `0x3800`×4 GiB ends at 2⁴⁶−1. The old blanket statement
-  was wrong for two CPUs: the unchanged allocator gives CPU2 another full 8 TiB,
-  above 2⁴⁶. See §11; this is a measured correction, not a dead end.
-* **"The `/P` + `/K` flash flags killed rev 1."** Refuted in §7 — the same command
-  flashed the image that boots.
 * **Recompiling the DSDT with `iasl`.** Fails: the resource templates ship with
   `Min=Max=0, Length=0xFDFC0000` and are filled at runtime, which modern iasl
   rejects (`Error 6049`, then *Maximum error count (200) exceeded*). Binary-patch
@@ -666,8 +624,8 @@ Geometry rules that are easy to get wrong:
 
 1. **Never edit the stock image in place.** Copy → patch → diff → verify. Keep an
    untouched copy of the original forever.
-2. Patch **by unique byte pattern**, and assert the pattern occurs exactly once in
-   16 MiB.
+2. Patch **by validated byte pattern**, requiring exactly one compatible site in
+   the discovered target module. Never borrow offsets from another BIOS image.
 3. After every patch run `verify_image.py` and diff against stock, expecting only
    the intended runs.
 4. Preserve FFS `Attributes` unless there is a verified reason to change them.
@@ -692,59 +650,58 @@ Geometry rules that are easy to get wrong:
 
 ---
 
-## 10. Status
+## 10. Current hardware status
 
-**Proven on hardware, historical SINGLE-CPU 8 TiB build** (the reference board, flashed to the main BIOS region;
-the image running on it is stock + patch 1 + patch 2 + a replaced POST logo,
-sha256 `01ea1341…`). Read back out of the flashed chip:
+The 4 TiB-per-CPU system boots on X9DRG-QF with
+2x E5-2620 v2, all installed memory detected, Above 4G ON and MI210 visible in
+Linux, with working NVMe boot.
 
-```
-0x0e3019e  ba 00 20 00 00 66 90 66 85 d2     patch 1: mov edx,0x2000 ; nop  (8 TiB)
-module 009 @0x4a5770  size 0x16168           patch 2 applied, stored UNCOMPRESSED
-  +0x23c5  41 b9 00 00 00 90 90              MBB = mov r9d, 0x90000000 ; nop
-  +0x23e2  41 b9 00 00 00 6c 90              MBL = mov r9d, 0x6C000000 ; nop
-```
+Uncompressed root-bridge/logo storage is hardware-proven on the reference
+board and is the default. A re-compressed root-bridge build has not been
+hardware-confirmed. Other-board offline validation is not a boot test.
 
-| | |
-|---|---|
-| Patch 1, MMIOH → 8 TiB | flashed; root bus window `[mem 0x380000000000-0x3fffffffffff window]` — exactly the 8 TiB requested |
-| Patch 2, aperture excludes ECAM | flashed and baked into flash; also proven standalone as an initrd ACPI table override (`ACPI: Table Upgrade`, root bus `[mem 0x90000000-0xfbffffff window]`, ECAM not handed out, `amdgpu` probes, `VRAM: 65520M`, `/dev/kfd`, `rocminfo` OK) |
-| Pure-Python FV01 repack, module stored uncompressed | flashed. Byte-identical to MMTool's `/r` output at both patch sites |
-| Logo replacement, pure Python | flashed; MMTool's volume walk of that image reports 1 / 140 / 26, identical to stock |
-| MMTool CLI | `/ec`+`/rc` round-trip byte-exact; `/r` of an unmodified `/e` extract byte-exact |
+## 11. NVMe boot driver — included in the main build
 
-**Not proven on hardware:** a **re-compressed** module booting on the board. The
-re-compressed stream is produced and consumed by the EDK2 Tiano codec and
-round-trips byte-identical, and the volume passes every structural check, but that
-image has not been flashed and POSTed. The uncompressed shape — the default — has.
+`patch_nvme.py` appends unchanged Win-Raid `NvmExpressDxe_5.ffs` (17,984 B,
+GUID `5BE3BDF4-53CF-46A3-A6A9-73C34A6E5EE3`) into discovered erased DXE tail
+space. The insertion stage does not change or move any pre-existing file or pad.
+The preceding root-bridge/logo stages can repack their volume.
 
-## 11. Dual-socket MMIOH overflow — measured correction
+`patch_bios.py` includes this automatically, fetching and hash-checking the
+pinned driver if missing. A valid already-present driver with the recognized
+GUID is preserved. Provenance: [docs/NVME.md](docs/NVME.md).
 
-The old size and bounds check treated MMIOH as a single system-wide window.
-Disassembly shows it is **PER CPU**. `0xE30300..0xE30357` assigns the primary
-window. `0xE30474..0xE304A5` assigns each other active CPU the next base and
-adds the SAME size-minus-one mask, then advances by one. Helpers `0xE6DCBE` and
-`0xE6DCE3` are 64-bit addition, not splitting/division. Debug strings identify
-these as the CPU MMIOH resource records.
+On reference stock, raw counts become **1 / 143 / 28 = 172**; MMTool
+**1 / 141 / 26**. These counts are measurements, not family-wide requirements.
+`verify_image.py --nvme-only <base> <candidate>` proves that only the new
+footprint changed and checks its pinned hash.
 
-At base 56 TiB, 8 TiB per CPU gives CPU1 [56,64) and CPU2 [64,72) TiB; CPU2
-exceeds the 46-bit limit. A user reports no POST with two matching E5-2620 v2s
-while one CPU boots with all four 64 GB DIMMs. This is consistent with the
-allocation bug, but does not prove the precise POST halt without an A/B test.
+## 12. Per-CPU MMIOH allocation
 
-Default is now **4 TiB per CPU, maximum two CPUs**. `--sockets 1 --size 0x2000`
-is an explicit SINGLE-CPU-only override, not runtime CPU detection/disablement.
-`verify_image.py` checks all declared CPU windows in every mode, including the
-flasher's structure gate. `flash.sh` defaults to `SOCKETS=2` and respects the
-verifier exit status; exceptions/crashes are refusals too.
+The size immediate is **PER CPU**. Reference `0xE30300..0xE30357` assigns the
+primary window; `0xE30474..0xE304A5` adds the same mask for each additional CPU,
+then one for the next base. Helpers `0xE6DCBE` and `0xE6DCE3` are 64-bit addition.
 
-`patch_mmioh.py --retune` changes an existing valid patch to the requested size,
-refuses overwrites, and updates the file-data checksum. Local corrected images
-change exactly `0xE301A0: 20→10` and `0xE26011: F4→04` from their old bases;
-all other bytes are unchanged. See [docs/DUAL_SOCKET.md](docs/DUAL_SOCKET.md).
+The default is **4 TiB per CPU, two-CPU budget**. Every declared window must fit
+below `2^46`: `base + sockets * size <= 2^46`. The base is read from the supported
+MRC allocator, not assumed from the board name. `--sockets` declares a budget;
+it does not detect or disable CPUs. All verifier modes check this bound.
+The reference allocator records have a `0x5A` stride; the parser validates the
+actual helper call targets rather than assuming those offsets on other images.
 
-**User-confirmed hardware result:** corrected 4 TiB-per-CPU system boots with
-2x E5-2620 v2, both CPUs/all installed memory detected, Above 4G Decoding ON,
-and MI210 visible in Linux. No new BAR-size/ROCm measurements or post-flash chip
-dump were supplied with that report. Native USB-free NVMe boot is not explicitly
-confirmed. Keep these distinctions when updating hardware status.
+## 13. Family support and build contract
+
+**The main command must apply MMIOH, ECAM, logo and NVMe together by default.**
+Run stages in temporary storage and publish no final image until verification
+passes. No interactive questions, board-name whitelist or borrowed SPI offsets.
+
+`firmware_family.py` discovers FVs, files, the MRC size site/base and helper call
+targets. Full default builds pass offline on X9DRG-QF 3.3 and X9DRi-F 3.4,
+including their different layouts and MRC instruction forms. Supported BIOS-region
+slices preserve their input length. Unknown encodings and invalid checksums are
+refusals. Compatibility limits and fixture provenance are in [README.md](README.md).
+
+The ECAM patch assumes the compatible C600 map documented in §2. Image analysis
+does not detect live register/setup changes. `flash.sh` remains specific to the
+reference board's measured full-chip geometry; do not generalize its flash
+regions merely because another BIOS builds successfully.
